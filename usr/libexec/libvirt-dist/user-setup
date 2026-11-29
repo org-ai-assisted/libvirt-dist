@@ -100,21 +100,39 @@ rewrite_kvm_to_qemu() {
 ## libvirt sets RLIMIT_CORE for each qemu process it spawns; its default (unlimited)
 ## EPERMs under the unprivileged qemu:///session daemon on a host whose HARD core
 ## limit is 0, so the domain fails to start ("cannot limit core file size ...
-## Operation not permitted"). Pin max_core to a permitted lower value and skip the
-## guest core dump, so session domains start regardless of the host hard core limit.
-## The session daemon reads this at startup and respawns on the next connect, so
-## writing it BEFORE the first virsh call makes it take effect with no restart (the
-## daemon may well have idle-exited anyway). Idempotent so a re-run is a no-op.
+## Operation not permitted"). Set max_core to a permitted lower value and skip the
+## guest core dump so session domains start regardless of the host hard core limit.
+## In a fresh login session the qemu:///session daemon is not yet running; it reads
+## qemu.conf at startup and socket-activates on the first virsh call below, so
+## writing the keys here takes effect with no restart (verified on-stage). MERGE the
+## two keys into any existing qemu.conf rather than overwriting it, so an operator's
+## own directives survive; pass the file through awk (never a shell var) so 'set -x'
+## cannot expand its possibly-secret contents into the journal.
 write_session_qemu_conf() {
-  local config_dir qemu_conf desired
+  local config_dir qemu_conf tmp
   config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/libvirt"
   qemu_conf="${config_dir}/qemu.conf"
-  desired="$(printf '%s\n' "max_core = 0" "dump_guest_core = 0")"
-  if [ -f "${qemu_conf}" ] && [ "$(cat -- "${qemu_conf}")" = "${desired}" ]; then
-    return 0
-  fi
   mkdir --parents -- "${config_dir}"
-  printf '%s\n' "${desired}" > "${qemu_conf}"
+  touch -- "${qemu_conf}"
+  tmp="$(mktemp -- "${qemu_conf}.XXXXXX")"
+  ## Replace our two keys in place (first match wins; a commented form too) and
+  ## append whichever is absent, leaving every other line untouched.
+  awk '
+    /^[[:space:]]*#?[[:space:]]*max_core[[:space:]]*=/ {
+      if (!mc) { print "max_core = 0"; mc = 1 }
+      next
+    }
+    /^[[:space:]]*#?[[:space:]]*dump_guest_core[[:space:]]*=/ {
+      if (!dg) { print "dump_guest_core = 0"; dg = 1 }
+      next
+    }
+    { print }
+    END {
+      if (!mc) { print "max_core = 0" }
+      if (!dg) { print "dump_guest_core = 0" }
+    }
+  ' < "${qemu_conf}" > "${tmp}"
+  mv -- "${tmp}" "${qemu_conf}"
 }
 
 ## First boot: the root installer (libvirt-dist-install.service, a multi-user.target
