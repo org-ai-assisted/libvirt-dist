@@ -111,7 +111,7 @@ fi
 temp_dir="$(mktemp --directory)"
 cp --recursive -- "${xml_source_dir}" "${temp_dir}"
 
-if virsh_session capabilities | grep "<domain type='kvm'>" ; then
+if virsh_session capabilities | grep --fixed-strings "<domain type='kvm'" >/dev/null 2>&1; then
   true "OK: found KVM"
 else
   for domain in "${domains[@]}"; do
