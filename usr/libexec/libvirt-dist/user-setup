@@ -117,14 +117,30 @@ write_session_qemu_conf() {
   printf '%s\n' "${desired}" > "${qemu_conf}"
 }
 
+## First boot: the root installer (libvirt-dist-install.service, a multi-user.target
+## oneshot) is not ordered before user sessions, so the user manager can start this
+## per-user setup before /mnt/shared exists. Wait out that race rather than failing
+## the whole setup (and defining no domains); a genuinely absent share (installer
+## failed/absent) still fails loud after the timeout. Timeout overridable for tests.
+wait_for_shared_dir() {
+  local waited timeout
+  waited=0
+  timeout="${LIBVIRT_DIST_SHARED_WAIT:-60}"
+  while [ ! -d "${shared_dir}" ]; do
+    if [ "${waited}" -ge "${timeout}" ]; then
+      printf '%s\n' "ERROR: shared folder ${shared_dir} is missing after ${timeout}s; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
+      exit 1
+    fi
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+}
+
 ## The shared folder + its kvmsf group are created by the root libvirt-dist
 ## install (a /mnt system path, root:kvmsf 2770 -- both "user" and "sysmaint"
 ## reach it; a $HOME dir could not). Fail loud if absent rather than attaching a
 ## dangling source.
-if [ ! -d "${shared_dir}" ]; then
-  printf '%s\n' "ERROR: shared folder ${shared_dir} is missing; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
-  exit 1
-fi
+wait_for_shared_dir
 
 ## Pin the per-user session core-limit BEFORE the first qemu:///session connect, so
 ## the daemon reads it on activation and session domains start under a host hard
