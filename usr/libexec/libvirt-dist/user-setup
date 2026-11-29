@@ -104,34 +104,33 @@ rewrite_kvm_to_qemu() {
 ## guest core dump so session domains start regardless of the host hard core limit.
 ## In a fresh login session the qemu:///session daemon is not yet running; it reads
 ## qemu.conf at startup and socket-activates on the first virsh call below, so
-## writing the keys here takes effect with no restart (verified on-stage). MERGE the
-## two keys into any existing qemu.conf rather than overwriting it, so an operator's
-## own directives survive; pass the file through awk (never a shell var) so 'set -x'
-## cannot expand its possibly-secret contents into the journal.
+## writing the keys here takes effect with no restart (verified on-stage).
+##
+## Deliberately do NOT parse or reimplement libvirt's qemu.conf grammar -- a
+## hand-rolled parser would drift from virConf and mishandle its ';' statement
+## separators and '"""' multi-line strings. Rely instead on one verified fact:
+## virConf is FIRST-occurrence-wins (virConfGetValue returns the first matching
+## entry; later duplicates are ignored). So PREPEND our two keys -- being first they
+## are authoritative over anything already in the file, with no line-editing, and the
+## operator's existing content is preserved verbatim below. File content flows only
+## through pipes/redirects, never a shell var, so 'set -x' cannot leak it.
 write_session_qemu_conf() {
   local config_dir qemu_conf tmp
   config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/libvirt"
   qemu_conf="${config_dir}/qemu.conf"
   mkdir --parents -- "${config_dir}"
-  touch -- "${qemu_conf}"
+  ## Already prepended (a re-run): our block is the first two lines, so leave it.
+  if [ -f "${qemu_conf}" ] \
+    && cmp --silent <(head --lines=2 -- "${qemu_conf}") <(printf '%s\n' "max_core = 0" "dump_guest_core = 0"); then
+    return 0
+  fi
   tmp="$(mktemp -- "${qemu_conf}.XXXXXX")"
-  ## Replace our two keys in place (first match wins; a commented form too) and
-  ## append whichever is absent, leaving every other line untouched.
-  awk '
-    /^[[:space:]]*#?[[:space:]]*max_core[[:space:]]*=/ {
-      if (!mc) { print "max_core = 0"; mc = 1 }
-      next
-    }
-    /^[[:space:]]*#?[[:space:]]*dump_guest_core[[:space:]]*=/ {
-      if (!dg) { print "dump_guest_core = 0"; dg = 1 }
-      next
-    }
-    { print }
-    END {
-      if (!mc) { print "max_core = 0" }
-      if (!dg) { print "dump_guest_core = 0" }
-    }
-  ' < "${qemu_conf}" > "${tmp}"
+  {
+    printf '%s\n' "max_core = 0" "dump_guest_core = 0"
+    if [ -f "${qemu_conf}" ]; then
+      cat -- "${qemu_conf}"
+    fi
+  } > "${tmp}"
   mv -- "${tmp}" "${qemu_conf}"
 }
 
