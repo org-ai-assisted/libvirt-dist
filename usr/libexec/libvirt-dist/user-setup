@@ -106,14 +106,16 @@ rewrite_kvm_to_qemu() {
 ## qemu.conf at startup and socket-activates on the first virsh call below, so
 ## writing the keys here takes effect with no restart (verified on-stage).
 ##
-## Deliberately do NOT parse or reimplement libvirt's qemu.conf grammar -- a
-## hand-rolled parser would drift from virConf and mishandle its ';' statement
-## separators and '"""' multi-line strings. Rely instead on one verified fact:
-## virConf is FIRST-occurrence-wins (virConfGetValue returns the first matching
-## entry; later duplicates are ignored). So PREPEND our two keys -- being first they
-## are authoritative over anything already in the file, with no line-editing, and the
-## operator's existing content is preserved verbatim below. File content flows only
-## through pipes/redirects, never a shell var, so 'set -x' cannot leak it.
+## Scope: this package edits only its OWN shipped files (the domain XML templates);
+## it must never parse or rewrite the operator's libvirt config. The per-user
+## qemu.conf is the one file it does not ship, so it adds ONLY our two keys and
+## leaves the rest untouched -- do NOT reimplement libvirt's qemu.conf grammar (a
+## hand-rolled parser would drift from virConf and mishandle its ';' separators and
+## '"""' multi-line strings). Rely on one verified fact instead -- virConf is
+## FIRST-occurrence-wins -- and PREPEND the two keys so they are authoritative over
+## anything already in the file, with no line-editing and the operator's content
+## preserved verbatim below. File content flows only through pipes/redirects, never a
+## shell var, so 'set -x' cannot leak it.
 write_session_qemu_conf() {
   local config_dir qemu_conf tmp
   config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/libvirt"
