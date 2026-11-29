@@ -97,6 +97,26 @@ rewrite_kvm_to_qemu() {
   str_replace "<vcpu placement='static' cpuset='1'>1</vcpu>" "" "${xml}"
 }
 
+## libvirt sets RLIMIT_CORE for each qemu process it spawns; its default (unlimited)
+## EPERMs under the unprivileged qemu:///session daemon on a host whose HARD core
+## limit is 0, so the domain fails to start ("cannot limit core file size ...
+## Operation not permitted"). Pin max_core to a permitted lower value and skip the
+## guest core dump, so session domains start regardless of the host hard core limit.
+## The session daemon reads this at startup and respawns on the next connect, so
+## writing it BEFORE the first virsh call makes it take effect with no restart (the
+## daemon may well have idle-exited anyway). Idempotent so a re-run is a no-op.
+write_session_qemu_conf() {
+  local config_dir qemu_conf desired
+  config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/libvirt"
+  qemu_conf="${config_dir}/qemu.conf"
+  desired="$(printf '%s\n' "max_core = 0" "dump_guest_core = 0")"
+  if [ -f "${qemu_conf}" ] && [ "$(cat -- "${qemu_conf}")" = "${desired}" ]; then
+    return 0
+  fi
+  mkdir --parents -- "${config_dir}"
+  printf '%s\n' "${desired}" > "${qemu_conf}"
+}
+
 ## The shared folder + its kvmsf group are created by the root libvirt-dist
 ## install (a /mnt system path, root:kvmsf 2770 -- both "user" and "sysmaint"
 ## reach it; a $HOME dir could not). Fail loud if absent rather than attaching a
@@ -105,6 +125,11 @@ if [ ! -d "${shared_dir}" ]; then
   printf '%s\n' "ERROR: shared folder ${shared_dir} is missing; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
   exit 1
 fi
+
+## Pin the per-user session core-limit BEFORE the first qemu:///session connect, so
+## the daemon reads it on activation and session domains start under a host hard
+## RLIMIT_CORE of 0.
+write_session_qemu_conf
 
 ## Copy the XML to a temporary directory so an interrupted run leaves the
 ## packaged files unmodified.
