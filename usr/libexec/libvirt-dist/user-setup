@@ -145,12 +145,13 @@ wait_for_shared_dir() {
   local waited timeout
   waited=0
   timeout="${LIBVIRT_DIST_SHARED_WAIT:-60}"
-  ## A non-integer timeout makes the -ge test below error (status 2) every pass;
-  ## inside the if-condition errexit swallows it and the loop never exits -- a silent
-  ## hang. Reject a non-integer override loudly instead.
+  ## A timeout the -ge test below cannot evaluate -- a non-digit, or 10+ digits which
+  ## overflow bash's signed 64-bit [ -- makes that test error (status 2) every pass;
+  ## inside the if-condition errexit swallows it and the loop never exits, a silent
+  ## hang. Reject such a value loudly instead. (A leading zero is read as decimal.)
   case "${timeout}" in
-    ''|*[!0-9]*)
-      printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_WAIT='${timeout}' must be a non-negative integer (seconds)." >&2
+    ''|*[!0-9]*|??????????*)
+      printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_WAIT='${timeout}' must be a non-negative integer of at most 9 digits (seconds)." >&2
       exit 1
       ;;
   esac
