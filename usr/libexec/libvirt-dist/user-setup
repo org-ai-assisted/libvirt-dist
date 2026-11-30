@@ -111,6 +111,12 @@ fi
 temp_dir="$(mktemp --directory)"
 cp --recursive -- "${xml_source_dir}" "${temp_dir}"
 
+## Detect KVM with a deliberately SIMPLE fixed-string match, NOT an XML parse: we do
+## not want to parse (or carry a parser for) libvirt's capabilities output here, so
+## this is intentionally a naive substring test, not a structural read. Dropping the
+## trailing '>' matches libvirt's self-closing <domain type='kvm'/> (and any nested
+## form); 'type=qemu' is a distinct string, so no false positive. A host without KVM
+## omits the kvm element -> grep fails -> the kvm->qemu rewrite runs.
 if virsh_session capabilities | grep --fixed-strings "<domain type='kvm'" >/dev/null 2>&1; then
   true "OK: found KVM"
 else
