@@ -97,84 +97,14 @@ rewrite_kvm_to_qemu() {
   str_replace "<vcpu placement='static' cpuset='1'>1</vcpu>" "" "${xml}"
 }
 
-## libvirt sets RLIMIT_CORE for each qemu process it spawns; its default (unlimited)
-## EPERMs under the unprivileged qemu:///session daemon on a host whose HARD core
-## limit is 0, so the domain fails to start ("cannot limit core file size ...
-## Operation not permitted"). Set max_core to a permitted lower value and skip the
-## guest core dump so session domains start regardless of the host hard core limit.
-## In a fresh login session the qemu:///session daemon is not yet running; it reads
-## qemu.conf at startup and socket-activates on the first virsh call below, so
-## writing the keys here takes effect with no restart (verified on-stage).
-##
-## Scope: this package edits only its OWN shipped files (the domain XML templates);
-## it must never parse or rewrite the operator's libvirt config. The per-user
-## qemu.conf is the one file it does not ship, so it adds ONLY our two keys and
-## leaves the rest untouched -- do NOT reimplement libvirt's qemu.conf grammar (a
-## hand-rolled parser would drift from virConf and mishandle its ';' separators and
-## '"""' multi-line strings). Rely on one verified fact instead -- virConf is
-## FIRST-occurrence-wins -- and PREPEND the two keys so they are authoritative over
-## anything already in the file, with no line-editing and the operator's content
-## preserved verbatim below. File content flows only through pipes/redirects, never a
-## shell var, so 'set -x' cannot leak it.
-write_session_qemu_conf() {
-  local config_dir qemu_conf tmp
-  config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/libvirt"
-  qemu_conf="${config_dir}/qemu.conf"
-  mkdir --parents -- "${config_dir}"
-  ## Already prepended (a re-run): our block is the first two lines, so leave it.
-  if [ -f "${qemu_conf}" ] \
-    && cmp --silent <(head --lines=2 -- "${qemu_conf}") <(printf '%s\n' "max_core = 0" "dump_guest_core = 0"); then
-    return 0
-  fi
-  tmp="$(mktemp -- "${qemu_conf}.XXXXXX")"
-  {
-    printf '%s\n' "max_core = 0" "dump_guest_core = 0"
-    if [ -f "${qemu_conf}" ]; then
-      cat -- "${qemu_conf}"
-    fi
-  } > "${tmp}"
-  mv -- "${tmp}" "${qemu_conf}"
-}
-
-## First boot: the root installer (libvirt-dist-install.service, a multi-user.target
-## oneshot) is not ordered before user sessions, so the user manager can start this
-## per-user setup before /mnt/shared exists. Wait out that race rather than failing
-## the whole setup (and defining no domains); a genuinely absent share (installer
-## failed/absent) still fails loud after the timeout. Timeout overridable for tests.
-wait_for_shared_dir() {
-  local waited timeout
-  waited=0
-  timeout="${LIBVIRT_DIST_SHARED_WAIT:-60}"
-  ## A timeout the -ge test below cannot evaluate -- a non-digit, or 10+ digits which
-  ## overflow bash's signed 64-bit [ -- makes that test error (status 2) every pass;
-  ## inside the if-condition errexit swallows it and the loop never exits, a silent
-  ## hang. Reject such a value loudly instead. (A leading zero is read as decimal.)
-  case "${timeout}" in
-    ''|*[!0-9]*|??????????*)
-      printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_WAIT='${timeout}' must be a non-negative integer of at most 9 digits (seconds)." >&2
-      exit 1
-      ;;
-  esac
-  while [ ! -d "${shared_dir}" ]; do
-    if [ "${waited}" -ge "${timeout}" ]; then
-      printf '%s\n' "ERROR: shared folder ${shared_dir} is missing after ${timeout}s; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
-      exit 1
-    fi
-    sleep 1
-    waited=$(( waited + 1 ))
-  done
-}
-
 ## The shared folder + its kvmsf group are created by the root libvirt-dist
 ## install (a /mnt system path, root:kvmsf 2770 -- both "user" and "sysmaint"
 ## reach it; a $HOME dir could not). Fail loud if absent rather than attaching a
 ## dangling source.
-wait_for_shared_dir
-
-## Pin the per-user session core-limit BEFORE the first qemu:///session connect, so
-## the daemon reads it on activation and session domains start under a host hard
-## RLIMIT_CORE of 0.
-write_session_qemu_conf
+if [ ! -d "${shared_dir}" ]; then
+  printf '%s\n' "ERROR: shared folder ${shared_dir} is missing; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
+  exit 1
+fi
 
 ## Copy the XML to a temporary directory so an interrupted run leaves the
 ## packaged files unmodified.
