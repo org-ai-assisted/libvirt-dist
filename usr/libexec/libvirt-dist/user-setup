@@ -61,9 +61,15 @@ add_shared_filesystem() {
   ## QEMU uses them as the creation mode DIRECTLY (not ANDed with the guest's own
   ## mode), subject to qemu's umask, so every guest-created host inode is 0640 /
   ## 0750 regardless of what the guest set: host "sysmaint" (kvmsf) can READ guest
-  ## files and TRAVERSE guest dirs. QEMU's 0600/0700 default would block even
-  ## that. Group-WRITE is withheld deliberately (0640 not 0660) -- read access is
-  ## the requirement. Guest-VISIBLE perms are unchanged (the guest's own mode).
+  ## files and TRAVERSE guest dirs. This group-read depends on the host dir's
+  ## setgid bit (the 2 in 2770) propagating group=kvmsf onto each guest-created
+  ## inode: the inode is owned by "user" (the qemu uid under session), NOT root,
+  ## so "sysmaint" reaches it as GROUP, not owner -- fmode supplies the bits,
+  ## setgid supplies the group (drop setgid and the group would be user's primary
+  ## group, so sysmaint would fall to "other" = 0 on a 0640 file). QEMU's 0600/0700
+  ## default would block even that. Group-WRITE is withheld deliberately (0640 not
+  ## 0660) -- read access is the requirement. Guest-VISIBLE perms are unchanged
+  ## (the guest's own mode).
   if ! domain_has_shared_filesystem "${domain}"; then
     virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "source=${source},target=shared,type=mount,accessmode=mapped,fmode=0640,dmode=0750"
   fi
@@ -100,7 +106,11 @@ rewrite_kvm_to_qemu() {
 ## The shared folder + its kvmsf group are created by the root libvirt-dist
 ## install (a /mnt system path, root:kvmsf 2770 -- both "user" and "sysmaint"
 ## reach it; a $HOME dir could not). Fail loud if absent rather than attaching a
-## dangling source.
+## dangling source. A first-boot timing race can trip this legitimately:
+## libvirt-dist-install.service (the root install) carries no Before= ordering
+## against this per-user unit, so the user manager may run this BEFORE the root
+## install has created ${shared_dir}; that is not necessarily a misconfiguration
+## and recovery is the next boot (setup.done is not written on this failing path).
 if [ ! -d "${shared_dir}" ]; then
   printf '%s\n' "ERROR: shared folder ${shared_dir} is missing; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
   exit 1

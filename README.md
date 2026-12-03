@@ -7,6 +7,12 @@ Whonix-Host grub branding, motd and issue banner.
 
 Whonix-Host boot popup.
 
+Shared folder: creates `/mnt/shared` on the host (group `kvmsf`, mode 2770)
+and attaches it to the Whonix-Gateway, Whonix-Workstation and Kicksecure
+domains over qemu:///session, so both the `user` and `sysmaint` accounts can
+exchange files with the guests. Guest-created host files are group-readable,
+not group-writable (read-across-accounts intent).
+
 See also:
 - https://www.kicksecure.com/wiki/KVM
 - https://www.kicksecure.com/wiki/QEMU

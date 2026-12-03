@@ -28,6 +28,10 @@ Description: Whonix Libvirt XML Files for KVM and QEMU
  .
  Whonix-Host boot popup.
  .
+ Shared folder: creates /mnt/shared (group kvmsf, mode 2770) and attaches it
+ to the Whonix and Kicksecure domains over qemu:///session so both the "user"
+ and "sysmaint" accounts can exchange files with the guests.
+ .
  See also:
  - https://www.kicksecure.com/wiki/KVM
  - https://www.kicksecure.com/wiki/QEMU
