@@ -5,11 +5,11 @@
 
 ## Per-user libvirt setup, run by libvirt-dist-user-setup.service in the user's
 ## own session. Defining the domains via qemu:///session keeps the VMs and images
-## owned by the desktop user (qemu runs as that user). The shared folder and its
-## kvmsf group are created by the root libvirt-dist install so both "user" and
-## "sysmaint" reach a system path (a $HOME dir could not be cross-account
-## traversable); here we only attach it. 9p accessmode=mapped decouples the
-## guest's own perms from the host dir.
+## owned by the desktop user (qemu runs as that user). The /mnt/shared root is
+## created by the root libvirt-dist install and handed to "user"; here we create a
+## per-vm subdir /mnt/shared/<domain> and attach ONLY that subtree to its domain, so
+## each guest is isolated from the others. 9p accessmode=mapped decouples the guest's
+## own perms from the host dir.
 
 ## Keep the command trace: it is this script's diagnostic output.
 set -x
@@ -26,15 +26,17 @@ done_marker="${state_dir}/setup.done"
 shared_dir="${LIBVIRT_DIST_SHARED_DIR:-/mnt/shared}"
 domains=(Whonix-Gateway Whonix-Workstation Kicksecure)
 
-## Shared-folder transport. 9p (accessmode=mapped) is the DEFAULT: verified end to
-## end, multi-account (both "user" and "sysmaint"), and host-hardening -- every
-## guest-created host inode is forced to fmode 0640, so the guest CANNOT create
-## suid/executable files on the host. "virtiofs" is an OPT-IN alternative: faster
-## and it preserves ownership/mode on the host, but it is passthrough (the guest's
-## own mode is reflected onto the host, so the guest CAN create suid/exec host
-## files -- a higher host-compromise risk) and multi-account group access is
-## UNVERIFIED (needs matching host/guest kvmsf gids or virtiofsd idmap), so treat it
-## as single-account ("user"). Switch with LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs.
+## Shared-folder transport. 9p (accessmode=mapped) is the DEFAULT: multi-account
+## (both "user" and "sysmaint" reach their OWN per-account subdir), and
+## host-hardening -- every guest-created host inode is forced to fmode 0640, so the
+## guest CANNOT create suid/executable files on the host. "virtiofs" is an OPT-IN
+## alternative: faster and it preserves ownership/mode on the host, but it is
+## passthrough (the guest's own mode is reflected onto the host, so the guest CAN
+## create suid/exec host files -- a higher host-compromise risk), and under
+## qemu:///session its unprivileged virtiofsd presents every inode as the one host
+## session uid, so only "user" (matching uid) reaches its subdir -- "sysmaint" needs
+## virtiofsd idmap. Treat virtiofs as single-account ("user"). Switch with
+## LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs.
 shared_transport="${LIBVIRT_DIST_SHARED_TRANSPORT:-9p}"
 if [ "${shared_transport}" != '9p' ] && [ "${shared_transport}" != 'virtiofs' ]; then
   printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_TRANSPORT must be '9p' or 'virtiofs', got '${shared_transport}'." >&2
@@ -80,19 +82,15 @@ add_shared_filesystem() {
     virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "driver.type=virtiofs,source.dir=${source},target.dir=shared"
     return
   fi
-  ## 9p mapped (default). fmode/dmode set the HOST backing mode for guest-created
-  ## inodes under mapped. QEMU uses them as the creation mode DIRECTLY (not ANDed
-  ## with the guest's own mode), subject to qemu's umask, so every guest-created
-  ## host inode is 0640 / 0750 regardless of what the guest set: host "sysmaint"
-  ## (kvmsf) can READ guest files and TRAVERSE guest dirs. This group-read depends
-  ## on the host dir's setgid bit (the 2 in 2770) propagating group=kvmsf onto each
-  ## guest-created inode: the inode is owned by "user" (the qemu uid under session),
-  ## NOT root, so "sysmaint" reaches it as GROUP, not owner -- fmode supplies the
-  ## bits, setgid supplies the group (drop setgid and the group would be user's
-  ## primary group, so sysmaint would fall to "other" = 0 on a 0640 file). QEMU's
-  ## 0600/0700 default would block even that. Group-WRITE is withheld deliberately
-  ## (0640 not 0660) -- read access is the requirement. Guest-VISIBLE perms are
-  ## unchanged (the guest's own mode).
+  ## 9p mapped (default). fmode/dmode cap the HOST backing mode of guest-created
+  ## inodes under mapped (QEMU uses them as the creation mode directly, subject to
+  ## its umask), so the guest CANNOT create suid/executable files on the host.
+  ## Cross-account and cross-vm reach is handled by ISOLATION, not by these bits:
+  ## /mnt/shared is user-owned 0700, the attached source is this vm's own subtree,
+  ## and each guest account writes into its own per-account 0700 subdir
+  ## (mount-shared, stored in mapped xattrs) -- so no other host account or guest
+  ## reaches in regardless. Guest-VISIBLE perms come from those subdirs, not from
+  ## fmode/dmode. No shared group is used (no kvmsf).
   virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "source=${source},target=shared,type=mount,accessmode=mapped,fmode=0640,dmode=0750"
 }
 
@@ -124,10 +122,10 @@ rewrite_kvm_to_qemu() {
   str_replace "<vcpu placement='static' cpuset='1'>1</vcpu>" "" "${xml}"
 }
 
-## The shared folder + its kvmsf group are created by the root libvirt-dist
-## install (a /mnt system path, root:kvmsf 2770 -- both "user" and "sysmaint"
-## reach it; a $HOME dir could not). Fail loud if absent rather than attaching a
-## dangling source. A first-boot timing race can trip this legitimately:
+## The /mnt/shared root is created by the root libvirt-dist install and handed to
+## "user"; the per-vm subdirs are created below. Fail loud if the root is absent
+## rather than attaching a dangling source. A first-boot timing race can trip this
+## legitimately:
 ## libvirt-dist-install.service (the root install) carries no Before= ordering
 ## against this per-user unit, so the user manager may run this BEFORE the root
 ## install has created ${shared_dir}; that is not necessarily a misconfiguration
@@ -160,16 +158,18 @@ for domain in "${domains[@]}"; do
   test -f "${temp_dir}/xml/${domain}.xml"
 done
 
-## One shared_dir for every domain is a DELIBERATE operator decision for this
-## Whonix-Host developer preview: a single simple /mnt/shared, convenience over
-## per-domain isolation. ACCEPTED tradeoff: a compromised Whonix-Gateway can
-## read/modify Whonix-Workstation transfer files via its own mapped mount, so
-## this does NOT provide Gateway-compromise isolation between the guests (the
-## 2770 kvmsf host perm only keeps non-member host accounts out). Splitting into
-## per-domain dirs is the operator's call -- do not "harden" it unprompted.
+## Per-vm isolation: each domain gets its OWN /mnt/shared/<domain> subtree as its
+## source.dir, so a compromised guest cannot reach another guest's transfer files.
+## Mode 0711 (traverse, not list): under virtiofs passthrough the guest sees this
+## host mode directly, so each account must be able to TRAVERSE into its own 0700
+## per-account subdir without listing the root. (/mnt/shared itself is 0700
+## user-owned, so no other host account reaches these on the host side.) Under 9p
+## mapped the guest-visible root mode instead comes from a guest-side xattr that
+## mount-shared sets; this host mode then only gates qemu's own access.
 for domain in "${domains[@]}"; do
   define_domain "${domain}" "${temp_dir}/xml/${domain}.xml"
-  add_shared_filesystem "${domain}" "${shared_dir}"
+  install -d -m 0711 -- "${shared_dir}/${domain}"
+  add_shared_filesystem "${domain}" "${shared_dir}/${domain}"
 done
 
 mkdir --parents -- "${state_dir}"

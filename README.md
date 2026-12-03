@@ -7,16 +7,18 @@ Whonix-Host grub branding, motd and issue banner.
 
 Whonix-Host boot popup.
 
-Shared folder: creates `/mnt/shared` on the host (group `kvmsf`, mode 2770)
-and attaches it to the Whonix-Gateway, Whonix-Workstation and Kicksecure
-domains over qemu:///session, so both the `user` and `sysmaint` accounts can
-exchange files with the guests. Guest-created host files are group-readable,
-not group-writable (read-across-accounts intent). The transport is 9p with
-`accessmode=mapped` by default, which forces every guest-created host inode to
-mode 0640 (the guest cannot create suid/executable files on the host). Set
-`LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs` to attach virtiofs instead (faster and
-it preserves host ownership/mode, but passthrough: single-account, and the guest
-can create suid/executable files on the host).
+Shared folder: creates `/mnt/shared` on the host (owned by `user`) and attaches a
+per-vm subtree `/mnt/shared/<vm-name>` to each of the Whonix-Gateway,
+Whonix-Workstation and Kicksecure domains over qemu:///session, so each guest is
+isolated from the others. Inside the share each guest account gets its own
+isolated `0700` subdir (`/mnt/shared/user`, `/mnt/shared/sysmaint`) -- no shared
+group, no cross-account read. The transport is 9p with `accessmode=mapped` by
+default, which forces every guest-created host inode to mode 0640 (the guest
+cannot create suid/executable files on the host) and supports both accounts. Set
+`LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs` to attach virtiofs instead (faster and it
+preserves host ownership/mode, but passthrough: under qemu:///session only the
+`user` account reaches its subdir, and the guest can create suid/executable files
+on the host).
 
 See also:
 - https://www.kicksecure.com/wiki/KVM

@@ -36,46 +36,25 @@ fi
 adduser user kvm >/dev/null || true
 adduser user libvirt >/dev/null || true
 
-## Shared folder: group-scoped so both "user" and "sysmaint" reach it. A single
-## $HOME dir cannot be cross-account traversable, so the share is a system path
-## /mnt/shared, root:kvmsf, mode 2770 (setgid + group rwx, NO world, NO sticky --
-## secure, not chmod 777). "sysmaint" and the qemu:///session "user" reach it via
-## the kvmsf group; setgid: new entries inherit the group.
-## Why these exact bits (the full owner/sticky matrix, so it is not re-litigated):
-##  - accessmode=mapped runs QEMU as "user" and stores the guest's ownership/mode
-##    as user.virtfs.* xattrs on this dir. The kernel (xattr_permission) blocks a
-##    NON-owner from setting user.* xattrs ONLY on a STICKY dir -- so the dir must
-##    be NON-sticky, else the guest-side 'chmod 3770' fixup fails EPERM and the
-##    share loses group access. A kvmsf member with group-write on a non-sticky
-##    dir CAN set them (verified empirically).
-##  - root ownership (NOT "user") stops a member from chmod-ing the host dir open
-##    to every local uid, or chgrp-ing it away.
-##  => root:kvmsf 2770 is the ONLY mode satisfying both; verified on a real boot.
-## INHERENT residual (unavoidable, documented): without the sticky bit a kvmsf
-## member can unlink/replace ANOTHER member's HOST file here. The sticky bit would
-## fix that but breaks the mapped xattr write above -- mutually exclusive. The
-## GUEST-side view still gets full sticky protection: mount-shared stores mode
-## 3770 in the mapped xattrs, which the guest kernel enforces.
-## accessmode=mapped keeps the guest's own perms decoupled from these host
-## perms. Path overridable for tests.
-## SUID/exec of this host dir: handled by security-misc remount-secure, not a
-## bespoke unit here. remount-secure rbinds /mnt onto itself at boot with
-## nosuid,nodev (level >= 1) plus noexec (default level 3), so this subdir
-## inherits them -- a setuid/exec file dropped here by one host account cannot
-## escalate when another runs it. Reopened only by remount_secure_level=0 or the
-## noremountsecure cmdline off-switch; the Kicksecure/Whonix host base defaults
-## to level 3. (Cross-member UNLINK above is separate and remains.)
+## Shared folder: ISOLATED per-vm, per-account dirs /mnt/shared/<vm>/<account>, so
+## there is no shared group and nothing cross-account or cross-vm to reach -- a
+## guest sees ONLY its own vm subtree, and inside it each account owns its own 0700
+## dir. This root step only creates /mnt/shared itself; the per-vm dirs and the
+## source.dir attach happen per user in user-setup (qemu:///session), which also
+## OWNS the tree so qemu-as-"user" can write the 9p mapped xattrs and virtiofs
+## passthrough presents the session user. Hand the root to "user" for that reason.
+## No root ownership / setgid / kvmsf group: isolation is by owner (0700), not by a
+## shared group, which removes the host-vs-guest kvmsf gid-alignment problem that
+## made virtiofs multi-account unreachable.
+## SUID/exec of these host dirs: handled by security-misc remount-secure (rbinds
+## /mnt with nosuid,nodev at level >= 1 plus noexec at the default level 3), not a
+## bespoke unit here.
 shared_dir="${LIBVIRT_DIST_SHARED_DIR:-/mnt/shared}"
-if ! getent group kvmsf >/dev/null; then
-   addgroup --system kvmsf
+install -d -m 0700 -- "${shared_dir}"
+## "user" may not exist yet at package-install time (chroot build); the install
+## service re-runs every boot and hands ownership over once the account exists --
+## the same first-boot ordering user-setup already tolerates. Until then /mnt/shared
+## stays root-owned 0700 and user-setup simply retries next boot.
+if getent passwd user >/dev/null; then
+   chown user:user -- "${shared_dir}"
 fi
-adduser user kvmsf >/dev/null || true
-if getent passwd sysmaint >/dev/null; then
-   adduser sysmaint kvmsf >/dev/null || true
-fi
-mkdir --parents -- "${shared_dir}"
-## root:kvmsf 2770 -- see the header: non-sticky so qemu-as-"user" (a kvmsf
-## member) can write the mapped user.virtfs.* xattrs, root-owned so no member can
-## chmod the host dir open.
-chown root:kvmsf -- "${shared_dir}"
-chmod 2770 -- "${shared_dir}"
