@@ -46,9 +46,10 @@ adduser user libvirt >/dev/null || true
 ## No root ownership / setgid / kvmsf group: isolation is by owner (0700), not by a
 ## shared group, which removes the host-vs-guest kvmsf gid-alignment problem that
 ## made virtiofs multi-account unreachable.
-## SUID/exec of these host dirs: handled by security-misc remount-secure (rbinds
-## /mnt with nosuid,nodev at level >= 1 plus noexec at the default level 3), not a
-## bespoke unit here.
+## SUID/exec of these host dirs: handled by security-misc remount-secure (mounts
+## /mnt nosuid,nodev at level >= 1 plus noexec at the default level 3), not a
+## bespoke unit here. /mnt/shared is a plain subdir of /mnt, so it inherits those
+## flags; no per-dir remount needed.
 shared_dir="${LIBVIRT_DIST_SHARED_DIR:-/mnt/shared}"
 install -d -m 0700 -- "${shared_dir}"
 ## "user" may not exist yet at package-install time (chroot build); the install
