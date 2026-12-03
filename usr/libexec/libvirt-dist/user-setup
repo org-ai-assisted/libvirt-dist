@@ -26,6 +26,21 @@ done_marker="${state_dir}/setup.done"
 shared_dir="${LIBVIRT_DIST_SHARED_DIR:-/mnt/shared}"
 domains=(Whonix-Gateway Whonix-Workstation Kicksecure)
 
+## Shared-folder transport. 9p (accessmode=mapped) is the DEFAULT: verified end to
+## end, multi-account (both "user" and "sysmaint"), and host-hardening -- every
+## guest-created host inode is forced to fmode 0640, so the guest CANNOT create
+## suid/executable files on the host. "virtiofs" is an OPT-IN alternative: faster
+## and it preserves ownership/mode on the host, but it is passthrough (the guest's
+## own mode is reflected onto the host, so the guest CAN create suid/exec host
+## files -- a higher host-compromise risk) and multi-account group access is
+## UNVERIFIED (needs matching host/guest kvmsf gids or virtiofsd idmap), so treat it
+## as single-account ("user"). Switch with LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs.
+shared_transport="${LIBVIRT_DIST_SHARED_TRANSPORT:-9p}"
+if [ "${shared_transport}" != '9p' ] && [ "${shared_transport}" != 'virtiofs' ]; then
+  printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_TRANSPORT must be '9p' or 'virtiofs', got '${shared_transport}'." >&2
+  exit 1
+fi
+
 ## Run from a source checkout as well as the installed tree: empty prefix -> /usr.
 ## Safe as an env base here (unlike the root 'install') because this runs as the
 ## unprivileged user in their own session -- no privilege boundary to cross.
@@ -44,35 +59,41 @@ domain_has_shared_filesystem() {
   virsh_session dumpxml --inactive "${1}" \
     | grep --fixed-strings "target dir='shared'" >/dev/null 2>&1
 }
-## 9p (accessmode=mapped) is the DEFAULT and only auto-attached transport: it is
-## verified end to end, including guest-side group access for both 'user' and
-## 'sysmaint' (vm-config-dist mount-shared re-applies the kvmsf group on the
-## mounted root; mapped-mode xattrs decouple the guest perms from the host
-## dir). virtiofs is an OPT-IN: the guest's mount-shared tries virtiofs FIRST and
-## only falls back to 9p, so it engages automatically when a virtiofs device is
-## attached instead. Not force-attached here -- virtiofs multi-account (group)
-## access needs its own posix-acl verification (libvirt >= 10 session-mode idmap
-## + shared-memory backing) before it can replace the verified 9p default.
+## Attach the shared folder for ${shared_transport}. The guest's mount-shared tries
+## virtiofs FIRST and falls back to 9p, so whichever device is attached engages
+## automatically guest-side. Idempotency is keyed on the <target dir='shared'/> tag
+## (see domain_has_shared_filesystem), so a re-run is a clean no-op either way.
 add_shared_filesystem() {
   local domain source
   domain="${1}"
   source="${2}"
-  ## fmode/dmode set the HOST backing mode for guest-created inodes under mapped.
-  ## QEMU uses them as the creation mode DIRECTLY (not ANDed with the guest's own
-  ## mode), subject to qemu's umask, so every guest-created host inode is 0640 /
-  ## 0750 regardless of what the guest set: host "sysmaint" (kvmsf) can READ guest
-  ## files and TRAVERSE guest dirs. This group-read depends on the host dir's
-  ## setgid bit (the 2 in 2770) propagating group=kvmsf onto each guest-created
-  ## inode: the inode is owned by "user" (the qemu uid under session), NOT root,
-  ## so "sysmaint" reaches it as GROUP, not owner -- fmode supplies the bits,
-  ## setgid supplies the group (drop setgid and the group would be user's primary
-  ## group, so sysmaint would fall to "other" = 0 on a 0640 file). QEMU's 0600/0700
-  ## default would block even that. Group-WRITE is withheld deliberately (0640 not
-  ## 0660) -- read access is the requirement. Guest-VISIBLE perms are unchanged
-  ## (the guest's own mode).
-  if ! domain_has_shared_filesystem "${domain}"; then
-    virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "source=${source},target=shared,type=mount,accessmode=mapped,fmode=0640,dmode=0750"
+  if domain_has_shared_filesystem "${domain}"; then
+    return
   fi
+  if [ "${shared_transport}" = 'virtiofs' ]; then
+    ## virtiofs REQUIRES a shared-memory backing on the domain or the device fails
+    ## to start; memfd needs no hugepage setup and works under qemu:///session.
+    ## --edit merges into the shipped <memoryBacking> (keeps nosharepages). virtiofs
+    ## is passthrough (no mapped mode), so the guest's own mode reaches the host --
+    ## see the transport note above for the suid/exec host-risk tradeoff.
+    virt-xml --connect qemu:///session "${domain}" --edit --memorybacking "source.type=memfd,access.mode=shared"
+    virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "driver.type=virtiofs,source.dir=${source},target.dir=shared"
+    return
+  fi
+  ## 9p mapped (default). fmode/dmode set the HOST backing mode for guest-created
+  ## inodes under mapped. QEMU uses them as the creation mode DIRECTLY (not ANDed
+  ## with the guest's own mode), subject to qemu's umask, so every guest-created
+  ## host inode is 0640 / 0750 regardless of what the guest set: host "sysmaint"
+  ## (kvmsf) can READ guest files and TRAVERSE guest dirs. This group-read depends
+  ## on the host dir's setgid bit (the 2 in 2770) propagating group=kvmsf onto each
+  ## guest-created inode: the inode is owned by "user" (the qemu uid under session),
+  ## NOT root, so "sysmaint" reaches it as GROUP, not owner -- fmode supplies the
+  ## bits, setgid supplies the group (drop setgid and the group would be user's
+  ## primary group, so sysmaint would fall to "other" = 0 on a 0640 file). QEMU's
+  ## 0600/0700 default would block even that. Group-WRITE is withheld deliberately
+  ## (0640 not 0660) -- read access is the requirement. Guest-VISIBLE perms are
+  ## unchanged (the guest's own mode).
+  virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "source=${source},target=shared,type=mount,accessmode=mapped,fmode=0640,dmode=0750"
 }
 
 ## The shipped XML carries no fixed <uuid>, so 'virsh define' mints a new one
