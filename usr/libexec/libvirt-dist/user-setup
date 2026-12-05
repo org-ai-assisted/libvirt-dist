@@ -1,0 +1,176 @@
+#!/bin/bash
+
+## Copyright (C) 2019 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
+## See the file COPYING for copying conditions.
+
+## Per-user libvirt setup, run by libvirt-dist-user-setup.service in the user's
+## own session. Defining the domains via qemu:///session keeps the VMs and images
+## owned by the desktop user (qemu runs as that user). The /mnt/shared root is
+## created by the root libvirt-dist install and handed to "user"; here we create a
+## per-vm subdir /mnt/shared/<domain> and attach ONLY that subtree to its domain, so
+## each guest is isolated from the others. 9p accessmode=mapped decouples the guest's
+## own perms from the host dir.
+
+## Keep the command trace: it is this script's diagnostic output.
+set -x
+set -o errexit
+set -o nounset
+set -o pipefail
+set -o errtrace
+shopt -s inherit_errexit
+shopt -s shift_verbose
+export LC_ALL=C
+
+state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/libvirt-dist"
+done_marker="${state_dir}/setup.done"
+shared_dir="${LIBVIRT_DIST_SHARED_DIR:-/mnt/shared}"
+domains=(Whonix-Gateway Whonix-Workstation Kicksecure)
+
+## Shared-folder transport. 9p (accessmode=mapped) is the DEFAULT: multi-account
+## (both "user" and "sysmaint" reach their OWN per-account subdir), and
+## host-hardening -- every guest-created host inode is forced to fmode 0640, so the
+## guest CANNOT create suid/executable files on the host. "virtiofs" is an OPT-IN
+## alternative: faster and it preserves ownership/mode on the host, but it is
+## passthrough (the guest's own mode is reflected onto the host, so the guest CAN
+## create suid/exec host files -- a higher host-compromise risk), and under
+## qemu:///session its unprivileged virtiofsd presents every inode as the one host
+## session uid, so only "user" (matching uid) reaches its subdir -- "sysmaint" needs
+## virtiofsd idmap. Treat virtiofs as single-account ("user"). Switch with
+## LIBVIRT_DIST_SHARED_TRANSPORT=virtiofs.
+shared_transport="${LIBVIRT_DIST_SHARED_TRANSPORT:-9p}"
+if [ "${shared_transport}" != '9p' ] && [ "${shared_transport}" != 'virtiofs' ]; then
+  printf '%s\n' "ERROR: LIBVIRT_DIST_SHARED_TRANSPORT must be '9p' or 'virtiofs', got '${shared_transport}'." >&2
+  exit 1
+fi
+
+## Run from a source checkout as well as the installed tree: empty prefix -> /usr.
+## Safe as an env base here (unlike the root 'install') because this runs as the
+## unprivileged user in their own session -- no privilege boundary to cross.
+xml_source_dir="${LIBVIRT_DIST_REPO:-}/usr/share/libvirt-dist/xml"
+
+virsh_session() {
+  virsh --connect qemu:///session "$@"
+}
+
+## virt-xml --add-device appends unconditionally. Key the idempotency guard on
+## the <target dir='shared'/> MOUNT TAG, which libvirt requires unique per
+## domain -- NOT the source path. Keying on the source would miss an existing
+## device whose source differs (e.g. an older path) and append a second
+## target='shared' device, which makes the domain fail to start.
+domain_has_shared_filesystem() {
+  virsh_session dumpxml --inactive "${1}" \
+    | grep --fixed-strings "target dir='shared'" >/dev/null 2>&1
+}
+## Attach the shared folder for ${shared_transport}. The guest's mount-shared tries
+## virtiofs FIRST and falls back to 9p, so whichever device is attached engages
+## automatically guest-side. Idempotency is keyed on the <target dir='shared'/> tag
+## (see domain_has_shared_filesystem), so a re-run is a clean no-op either way.
+add_shared_filesystem() {
+  local domain source
+  domain="${1}"
+  source="${2}"
+  if domain_has_shared_filesystem "${domain}"; then
+    return
+  fi
+  if [ "${shared_transport}" = 'virtiofs' ]; then
+    ## virtiofs REQUIRES a shared-memory backing on the domain or the device fails
+    ## to start; memfd needs no hugepage setup and works under qemu:///session.
+    ## --edit merges into the shipped <memoryBacking> (keeps nosharepages). virtiofs
+    ## is passthrough (no mapped mode), so the guest's own mode reaches the host --
+    ## see the transport note above for the suid/exec host-risk tradeoff.
+    virt-xml --connect qemu:///session "${domain}" --edit --memorybacking "source.type=memfd,access.mode=shared"
+    virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "driver.type=virtiofs,source.dir=${source},target.dir=shared"
+    return
+  fi
+  ## 9p mapped (default). fmode/dmode cap the HOST backing mode of guest-created
+  ## inodes under mapped (QEMU uses them as the creation mode directly, subject to
+  ## its umask), so the guest CANNOT create suid/executable files on the host.
+  ## Cross-account and cross-vm reach is handled by ISOLATION, not by these bits:
+  ## /mnt/shared is user-owned 0700, the attached source is this vm's own subtree,
+  ## and each guest account writes into its own per-account 0700 subdir
+  ## (mount-shared, stored in mapped xattrs) -- so no other host account or guest
+  ## reaches in regardless. Guest-VISIBLE perms come from those subdirs, not from
+  ## fmode/dmode. No shared group is used (no kvmsf).
+  virt-xml --connect qemu:///session "${domain}" --add-device --filesystem "source=${source},target=shared,type=mount,accessmode=mapped,fmode=0640,dmode=0750"
+}
+
+## The shipped XML carries no fixed <uuid>, so 'virsh define' mints a new one
+## each call and a re-define by name fails. Define only when absent, so a re-run
+## (guard removed, partial prior run) is a clean no-op.
+define_domain() {
+  local domain domain_xml
+  domain="${1}"
+  domain_xml="${2}"
+  if ! virsh_session dominfo "${domain}" >/dev/null 2>&1; then
+    virsh_session define "${domain_xml}"
+  fi
+}
+
+## Host without KVM (CI / nested virt): libvirt refuses domain type 'kvm'.
+## define/undefine never starts the VM, so the 'qemu' type validates identically.
+## str_replace is a no-op when a string is absent, so one routine covers every
+## domain regardless of which of these elements it carries.
+rewrite_kvm_to_qemu() {
+  local xml
+  xml="${1}"
+  str_replace "<domain type='kvm'>" "<domain type='qemu'>" "${xml}"
+  str_replace "<cpu mode='host-passthrough'/>" "" "${xml}"
+  ## https://forums.whonix.org/t/whonix-host-operating-system/3931/251
+  str_replace "<pvspinlock state='on'/>" "" "${xml}"
+  ## https://forums.whonix.org/t/whonix-host-operating-system/3931/284
+  str_replace "<vcpu placement='static' cpuset='0'>1</vcpu>" "" "${xml}"
+  str_replace "<vcpu placement='static' cpuset='1'>1</vcpu>" "" "${xml}"
+}
+
+## The /mnt/shared root is created by the root libvirt-dist install and handed to
+## "user"; the per-vm subdirs are created below. Fail loud if the root is absent
+## rather than attaching a dangling source. A first-boot timing race can trip this
+## legitimately:
+## libvirt-dist-install.service (the root install) carries no Before= ordering
+## against this per-user unit, so the user manager may run this BEFORE the root
+## install has created ${shared_dir}; that is not necessarily a misconfiguration
+## and recovery is the next boot (setup.done is not written on this failing path).
+if [ ! -d "${shared_dir}" ]; then
+  printf '%s\n' "ERROR: shared folder ${shared_dir} is missing; run the root libvirt-dist install (libvirt-dist-install.service) first." >&2
+  exit 1
+fi
+
+## Copy the XML to a temporary directory so an interrupted run leaves the
+## packaged files unmodified.
+temp_dir="$(mktemp --directory)"
+cp --recursive -- "${xml_source_dir}" "${temp_dir}"
+
+## Detect KVM with a deliberately SIMPLE fixed-string match, NOT an XML parse: we do
+## not want to parse (or carry a parser for) libvirt's capabilities output here, so
+## this is intentionally a naive substring test, not a structural read. Dropping the
+## trailing '>' matches libvirt's self-closing <domain type='kvm'/> (and any nested
+## form); 'type=qemu' is a distinct string, so no false positive. A host without KVM
+## omits the kvm element -> grep fails -> the kvm->qemu rewrite runs.
+if virsh_session capabilities | grep --fixed-strings "<domain type='kvm'" >/dev/null 2>&1; then
+  true "OK: found KVM"
+else
+  for domain in "${domains[@]}"; do
+    rewrite_kvm_to_qemu "${temp_dir}/xml/${domain}.xml"
+  done
+fi
+
+for domain in "${domains[@]}"; do
+  test -f "${temp_dir}/xml/${domain}.xml"
+done
+
+## Per-vm isolation: each domain gets its OWN /mnt/shared/<domain> subtree as its
+## source.dir, so a compromised guest cannot reach another guest's transfer files.
+## Mode 0711 (traverse, not list): under virtiofs passthrough the guest sees this
+## host mode directly, so each account must be able to TRAVERSE into its own 0700
+## per-account subdir without listing the root. (/mnt/shared itself is 0700
+## user-owned, so no other host account reaches these on the host side.) Under 9p
+## mapped the guest-visible root mode instead comes from a guest-side xattr that
+## mount-shared sets; this host mode then only gates qemu's own access.
+for domain in "${domains[@]}"; do
+  define_domain "${domain}" "${temp_dir}/xml/${domain}.xml"
+  install -d -m 0711 -- "${shared_dir}/${domain}"
+  add_shared_filesystem "${domain}" "${shared_dir}/${domain}"
+done
+
+mkdir --parents -- "${state_dir}"
+touch -- "${done_marker}"
